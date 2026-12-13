@@ -31,7 +31,17 @@ function sign(encodedPayload: string): string {
     .digest("base64url");
 }
 
-function shouldUseSecureCookies(): boolean {
+function adminCookiesRequireHttps(): boolean {
+  const configured = process.env.ADMIN_COOKIE_SECURE?.trim().toLowerCase();
+
+  if (["1", "true", "yes", "on"].includes(configured || "")) {
+    return true;
+  }
+
+  if (["0", "false", "no", "off"].includes(configured || "")) {
+    return false;
+  }
+
   const configuredOrigin = process.env.APP_URL || process.env.NEXTAUTH_URL;
 
   if (configuredOrigin) {
@@ -119,7 +129,7 @@ export function verifyAdminSession(
 export function adminCookieOptions(httpOnly: boolean) {
   return {
     httpOnly,
-    secure: shouldUseSecureCookies(),
+    secure: adminCookiesRequireHttps(),
     sameSite: "strict" as const,
     path: "/",
     maxAge: ADMIN_SESSION_TTL_SECONDS,

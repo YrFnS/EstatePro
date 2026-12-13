@@ -3,7 +3,8 @@ import { DashboardClientBoundary } from "@/components/real-estate/dashboard-clie
 
 export const metadata: Metadata = {
   title: "Dashboard - EstatePro",
-  description: "Your personal dashboard — manage listings, track inquiries, view saved properties, and monitor market activity all in one place.",
+  description:
+    "Your personal dashboard — manage listings, track inquiries, view saved properties, and monitor market activity all in one place.",
 };
 
 export default function DashboardRoute() {
