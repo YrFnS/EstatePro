@@ -1,7 +1,12 @@
 "use client";
 
-import React, { createContext, useContext, useState, useCallback } from "react";
+import React, {
+  createContext,
+  useContext,
+  useCallback,
+} from "react";
 import { SessionProvider, signIn, signOut, useSession } from "next-auth/react";
+import { useHydrated } from "@/lib/use-hydrated";
 
 interface AuthUser {
   id: string;
@@ -24,15 +29,22 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 function AuthContextInner({ children }: { children: React.ReactNode }) {
   const { data: session, status } = useSession();
-  const isLoading = status === "loading";
+  const hydrated = useHydrated();
 
-  const user: AuthUser | null = session?.user
+  // SessionProvider can resolve a browser session before React hydrates a page,
+  // while the server rendered the same tree without that client-side session.
+  // Keep the first client snapshot identical to the server, then expose the
+  // authenticated account after hydration.
+  const sessionUser = hydrated ? session?.user : null;
+  const isLoading = !hydrated || status === "loading";
+
+  const user: AuthUser | null = sessionUser
     ? {
-        id: session.user.id,
-        email: session.user.email,
-        name: session.user.name,
-        role: session.user.role,
-        avatar: session.user.avatar,
+        id: sessionUser.id,
+        email: sessionUser.email,
+        name: sessionUser.name,
+        role: sessionUser.role,
+        avatar: sessionUser.avatar,
       }
     : null;
 

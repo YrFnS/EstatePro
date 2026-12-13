@@ -1,327 +1,199 @@
-#!/usr/bin/env python3
-"""EstatePro E2E runner extensions.
-
-Keeps the main acceptance suite readable while adding richer browser stacks,
-UI form coverage, and regression checks discovered during the first pass.
-"""
-
 from __future__ import annotations
 
 import re
-from pathlib import Path
-from typing import Any
+from urllib.parse import urlparse
 
-import e2e_estatepro as suite
-from playwright.sync_api import BrowserContext, Page
+import e2e_estatepro_playwright as suite
 
 
-CHUNK_URL_PATTERN = re.compile(
-    r"https?://[^\s)]+/_next/static/chunks/[^\s):]+\.js"
-)
+def first_visible(locator):
+    for index in range(locator.count()):
+        candidate = locator.nth(index)
+        if candidate.is_visible():
+            return candidate
+    return None
 
 
-def observe_page(page: Page) -> dict[str, list[Any]]:
-    signals: dict[str, list[Any]] = {
-        "pageErrors": [],
-        "consoleErrors": [],
-        "criticalConsoleErrors": [],
-        "serverErrors": [],
+def patched_request_failed(self, request):
+    if not request.url.startswith(suite.BASE_URL):
+        return
+
+    failure = request.failure or ""
+    parsed = urlparse(request.url)
+
+    # Next.js cancels speculative React Server Component requests when a
+    # navigation is superseded. These aborted `_rsc` prefetches are expected
+    # browser behavior, not application failures.
+    if "net::ERR_ABORTED" in failure and "_rsc=" in parsed.query:
+        return
+
+    self.request_failures.append(
+        f"{request.method} {request.url}: {failure}"
+    )
+
+
+def patched_visit(
+    page,
+    signals,
+    path,
+    persona,
+    *,
+    expected_text=None,
+    screenshot=True,
+):
+    signals.reset()
+    response = page.goto(
+        f"{suite.BASE_URL}{path}",
+        wait_until="domcontentloaded",
+    )
+    suite.require(response is not None, f"No document response for {path}")
+    suite.require(response.status < 400, f"{path} returned {response.status}")
+    page.locator("body").wait_for(state="visible")
+
+    # Authenticated workspaces often validate their protected session after
+    # the document has loaded. Wait for their stable page marker rather than
+    # treating the intentional loading state as missing content.
+    if expected_text:
+        page.get_by_text(expected_text, exact=False).first.wait_for(
+            state="visible",
+            timeout=15_000,
+        )
+    else:
+        page.wait_for_timeout(700)
+
+    body_text = page.locator("body").inner_text()
+    suite.require(
+        not re.search(
+            r"Application error|Internal Server Error|This page could not be found",
+            body_text,
+            re.IGNORECASE,
+        ),
+        f"{path} rendered an application error",
+    )
+
+    runtime = signals.assert_clean(f"{persona} {path}")
+    screenshot_path = None
+    if screenshot:
+        target = suite.SCREENSHOT_DIR / persona / f"{suite.slug(path)}.jpg"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(
+            path=str(target),
+            type="jpeg",
+            quality=65,
+            full_page=True,
+        )
+        screenshot_path = str(target)
+
+    return {
+        "path": path,
+        "statusCode": response.status,
+        "finalUrl": page.url,
+        "title": page.title(),
+        "bodyLength": len(body_text),
+        "runtime": runtime,
+        "screenshot": screenshot_path,
     }
 
-    def on_page_error(error: Any) -> None:
-        stack = getattr(error, "stack", None)
-        signals["pageErrors"].append(stack or str(error))
 
-    def on_console(message: Any) -> None:
-        if message.type != "error":
-            return
-        text = message.text
-        signals["consoleErrors"].append(text)
-        lowered = text.lower()
-        if any(marker in lowered for marker in suite.CRITICAL_CONSOLE_MARKERS):
-            signals["criticalConsoleErrors"].append(text)
+def patched_login_user(page, context, email):
+    page.goto(f"{suite.BASE_URL}/", wait_until="domcontentloaded")
 
-    def on_response(response: Any) -> None:
-        if response.status >= 500 and suite.same_origin(response.url):
-            signals["serverErrors"].append(
-                {"status": response.status, "url": response.url}
-            )
-
-    page.on("pageerror", on_page_error)
-    page.on("console", on_console)
-    page.on("response", on_response)
-    return signals
-
-
-def save_error_chunks(
-    context: BrowserContext,
-    details: dict[str, Any],
-    route_path: str,
-) -> list[str]:
-    signals = details.get("signals", {})
-    page_errors = signals.get("pageErrors", []) if isinstance(signals, dict) else []
-    urls: set[str] = set()
-
-    for error in page_errors:
-        urls.update(CHUNK_URL_PATTERN.findall(str(error)))
-
-    saved: list[str] = []
-    debug_root = Path(suite.ARTIFACT_ROOT) / "debug" / suite.slug(route_path)
-    debug_root.mkdir(parents=True, exist_ok=True)
-
-    for index, url in enumerate(sorted(urls), start=1):
-        try:
-            response = context.request.get(url)
-            if not response.ok:
-                continue
-            filename = url.rsplit("/", 1)[-1].split("?", 1)[0]
-            target = debug_root / f"{index:02d}-{filename}"
-            target.write_text(response.text(), encoding="utf-8")
-            saved.append(str(target))
-        except Exception:
-            continue
-
-    if saved:
-        details["capturedChunks"] = saved
-    return saved
-
-
-def ui_login(context: BrowserContext) -> dict[str, Any]:
-    page = context.new_page()
-    page.set_default_timeout(suite.DEFAULT_TIMEOUT_MS)
-    signals = observe_page(page)
-    details: dict[str, Any] = {"signals": signals}
-
-    try:
-        page.goto(suite.BASE_URL, wait_until="domcontentloaded")
-        page.wait_for_timeout(suite.SETTLE_MS)
-        sign_in_button = page.get_by_role(
-            "button", name="Sign In", exact=True
-        ).first
-        suite.expect(sign_in_button.is_visible(), "desktop Sign In button is not visible")
-        sign_in_button.click()
-        page.locator("#login-email").fill(suite.USERS["buyer"]["email"])
-        page.locator("#login-password").fill(suite.PASSWORD)
-        login_form = page.locator("form").filter(
-            has=page.locator("#login-email")
-        )
-        login_form.get_by_role(
-            "button", name="Sign In", exact=True
-        ).click()
-        page.locator("#login-email").wait_for(
-            state="hidden", timeout=suite.DEFAULT_TIMEOUT_MS
-        )
-
-        session_response, session_payload = suite.api_request(
-            context, "get", "/api/auth/session"
-        )
-        user = (
-            session_payload.get("user")
-            if isinstance(session_payload, dict)
-            else None
-        )
-        suite.expect(
-            session_response.status == 200 and isinstance(user, dict),
-            "UI login did not establish a session",
-            {"session": session_payload},
-        )
-        suite.expect(
-            user.get("email") == suite.USERS["buyer"]["email"],
-            "UI login established the wrong account",
-            {"session": session_payload},
-        )
-        details["session"] = session_payload
-        if signals["pageErrors"] or signals["criticalConsoleErrors"]:
-            raise suite.CheckFailure(
-                "UI login emitted critical browser errors", details
-            )
-        return details
-    finally:
-        details["screenshot"] = suite.screenshot(page, "buyer-ui", "login")
-        page.close()
-
-
-_original_route_health = suite.route_health
-
-
-def route_health(
-    context: BrowserContext,
-    persona: str,
-    path: str,
-    expected_texts: tuple[str, ...] = (),
-    *,
-    mobile: bool = False,
-) -> dict[str, Any]:
-    dynamic_listing_path = f"/properties/{suite.STATE.get('listing_id', 'missing')}"
-    expected_in_title = path == dynamic_listing_path and bool(expected_texts)
-
-    try:
-        details = _original_route_health(
-            context,
-            persona,
-            path,
-            () if expected_in_title else expected_texts,
-            mobile=mobile,
-        )
-    except suite.CheckFailure as error:
-        save_error_chunks(context, error.details, path)
-        raise
-
-    if expected_in_title:
-        title = str(details.get("title", "")).lower()
-        missing = [text for text in expected_texts if text.lower() not in title]
-        suite.expect(
-            not missing,
-            f"missing expected text from localized page title: {', '.join(missing)}",
-            details,
-        )
-
-    if path != "/contact" or persona != "guest" or mobile:
-        return details
-
-    page = context.new_page()
-    page.set_default_timeout(suite.DEFAULT_TIMEOUT_MS)
-    signals = observe_page(page)
-    submission: dict[str, Any] = {"signals": signals}
-
-    try:
-        page.goto(
-            f"{suite.BASE_URL}/contact",
-            wait_until="domcontentloaded",
-            timeout=suite.DEFAULT_TIMEOUT_MS,
-        )
-        page.wait_for_timeout(500)
-        page.locator("#name").fill("EstatePro E2E Visitor")
-        page.locator("#email").fill("contact-e2e@estatepro.test")
-        page.locator("#phone").fill("+964 770 000 0000")
-        page.locator("#subject").fill("Browser acceptance message")
-        page.locator("#message").fill(
-            "This message verifies the full EstatePro contact form workflow."
-        )
-        contact_form = page.locator("form").filter(
-            has=page.locator("#name")
-        )
-
-        with page.expect_response(
-            lambda response: response.url.endswith("/api/contact")
-            and response.request.method == "POST",
-            timeout=suite.DEFAULT_TIMEOUT_MS,
-        ) as response_info:
-            contact_form.locator('button[type="submit"]').click()
-
-        response = response_info.value
-        submission["statusCode"] = response.status
-        suite.expect(
-            response.status == 201,
-            f"contact form returned HTTP {response.status}",
-            submission,
-        )
-        page.locator('[data-testid="contact-success"]').wait_for(
-            state="visible", timeout=suite.DEFAULT_TIMEOUT_MS
-        )
-        suite.expect(
-            not signals["pageErrors"],
-            "contact submission emitted a page error",
-            submission,
-        )
-        suite.expect(
-            not signals["serverErrors"],
-            "contact submission emitted a same-origin 5xx response",
-            submission,
-        )
-        submission["screenshot"] = suite.screenshot(
-            page, "guest", "contact-submitted"
-        )
-        details["formSubmission"] = submission
-        return details
-    finally:
-        page.close()
-
-
-_original_create_agent_listing = suite.create_agent_listing
-
-
-def create_agent_listing(context: BrowserContext) -> dict[str, Any]:
-    details = _original_create_agent_listing(context)
-    listing_id = suite.STATE.get("listing_id")
-    suite.expect(bool(listing_id), "agent listing id is unavailable")
-
-    browser = context.browser
-    suite.expect(browser is not None, "browser is unavailable for privacy checks")
-    buyer = browser.new_context(
-        base_url=suite.BASE_URL,
-        viewport={"width": 1440, "height": 1000},
-        locale="en-US",
-        service_workers="block",
+    sign_in_buttons = page.get_by_role(
+        "button", name=re.compile(r"^sign in$", re.IGNORECASE)
     )
-    privacy_results: dict[str, Any] = {}
+    sign_in_button = first_visible(sign_in_buttons)
 
-    try:
-        suite.nextauth_login(
-            buyer,
-            suite.USERS["buyer"]["email"],
-            suite.USERS["buyer"]["role"],
-        )
+    if sign_in_button is None:
+        page.get_by_role("button", name="Menu").click()
+        page.get_by_role(
+            "navigation", name="Mobile navigation"
+        ).wait_for(state="visible")
+        sign_in_button = first_visible(sign_in_buttons)
 
-        for endpoint, response_key in (
-            ("/api/account/favorites", "favorites"),
-            ("/api/account/comparison", "comparison"),
-        ):
-            before_response, before_payload = suite.api_request(
-                buyer, "get", endpoint
-            )
-            suite.expect(
-                before_response.status == 200,
-                f"failed to load {response_key} before privacy check",
-                {"response": before_payload},
-            )
-            before_ids = (
-                before_payload.get(response_key, [])
-                if isinstance(before_payload, dict)
-                else []
-            )
+    suite.require(sign_in_button is not None, "A visible Sign In button was not found")
+    sign_in_button.click()
 
-            update_response, update_payload = suite.api_request(
-                buyer,
-                "put",
-                endpoint,
-                data={"ids": [listing_id]},
-            )
-            suite.expect(
-                update_response.status == 404,
-                f"{endpoint} accepted a private pending listing",
-                {"statusCode": update_response.status, "response": update_payload},
-            )
+    email_input = page.locator("#login-email")
+    password_input = page.locator("#login-password")
+    email_input.wait_for(state="visible")
+    email_input.fill(email)
+    password_input.fill(suite.DEMO_PASSWORD)
 
-            after_response, after_payload = suite.api_request(
-                buyer, "get", endpoint
-            )
-            after_ids = (
-                after_payload.get(response_key, [])
-                if isinstance(after_payload, dict)
-                else []
-            )
-            suite.expect(
-                after_response.status == 200 and after_ids == before_ids,
-                f"rejected private {response_key} update changed stored state",
-                {"before": before_payload, "after": after_payload},
-            )
-            privacy_results[response_key] = {
-                "statusCode": update_response.status,
-                "statePreserved": True,
-            }
-    finally:
-        buyer.close()
+    form = email_input.locator("xpath=ancestor::form")
+    with page.expect_response(
+        lambda response: "/api/auth/callback/credentials" in response.url
+        and response.request.method == "POST"
+    ) as callback_info:
+        form.get_by_role(
+            "button", name=re.compile(r"^sign in$", re.IGNORECASE)
+        ).click()
 
-    details["privateListingProtection"] = privacy_results
-    return details
+    callback = callback_info.value
+    suite.require(
+        callback.status < 400,
+        f"Credentials callback returned {callback.status}",
+    )
+    email_input.wait_for(state="hidden")
+
+    me_response = suite.context_request(context, "GET", "/api/auth/me")
+    suite.require_status(me_response, 200, "GET /api/auth/me")
+    payload = suite.response_json(me_response)
+    suite.require(
+        payload.get("user", {}).get("email") == email,
+        "Authenticated account email mismatch",
+    )
+    return payload["user"]
 
 
-suite.observe_page = observe_page
-suite.ui_login = ui_login
-suite.route_health = route_health
-suite.create_agent_listing = create_agent_listing
+def patched_login_admin(page, context):
+    page.goto(f"{suite.BASE_URL}/admin", wait_until="domcontentloaded")
+    email_input = page.locator("#admin-email")
+    password_input = page.locator("#admin-password")
+    email_input.wait_for(state="visible")
+    submit = email_input.locator("xpath=ancestor::form").get_by_role(
+        "button", name=re.compile(r"^sign in$", re.IGNORECASE)
+    )
+
+    email_input.fill(suite.ACCOUNTS["agent"]["email"])
+    password_input.fill(suite.DEMO_PASSWORD)
+    with page.expect_response(
+        lambda response: "/api/admin/login" in response.url
+        and response.request.method == "POST"
+    ) as rejected_info:
+        submit.click()
+    suite.require(
+        rejected_info.value.status == 401,
+        "Agent credentials crossed the admin boundary",
+    )
+
+    email_input.fill(suite.ACCOUNTS["admin"]["email"])
+    password_input.fill(suite.DEMO_PASSWORD)
+    with page.expect_response(
+        lambda response: "/api/admin/login" in response.url
+        and response.request.method == "POST"
+    ) as accepted_info:
+        submit.click()
+    suite.require(
+        accepted_info.value.status == 200,
+        "Administrator login was rejected",
+    )
+    page.get_by_role(
+        "heading", name="Overview", exact=True
+    ).wait_for(state="visible")
+
+    me_response = suite.context_request(context, "GET", "/api/admin/me")
+    suite.require_status(me_response, 200, "GET /api/admin/me")
+    payload = suite.response_json(me_response)
+    suite.require(
+        payload.get("user", {}).get("role") == "admin",
+        "Admin session role mismatch",
+    )
+    return payload["user"]
 
 
-if __name__ == "__main__":
-    raise SystemExit(suite.main())
+suite.RuntimeSignals._on_request_failed = patched_request_failed
+suite.visit = patched_visit
+suite.login_user = patched_login_user
+suite.login_admin = patched_login_admin
+
+raise SystemExit(suite.main())

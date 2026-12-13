@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
-import { DashboardPageClient } from "@/components/real-estate/dashboard-page-client";
-import { PageShell } from "@/components/page-shell";
+import { DashboardClientBoundary } from "@/components/real-estate/dashboard-client-boundary";
 
 export const metadata: Metadata = {
   title: "Dashboard - EstatePro",
@@ -9,9 +8,5 @@ export const metadata: Metadata = {
 };
 
 export default function DashboardRoute() {
-  return (
-    <PageShell>
-      <DashboardPageClient />
-    </PageShell>
-  );
+  return <DashboardClientBoundary />;
 }

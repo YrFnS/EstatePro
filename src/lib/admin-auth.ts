@@ -42,6 +42,16 @@ function adminCookiesRequireHttps(): boolean {
     return false;
   }
 
+  const configuredOrigin = process.env.APP_URL || process.env.NEXTAUTH_URL;
+
+  if (configuredOrigin) {
+    try {
+      return new URL(configuredOrigin).protocol === "https:";
+    } catch {
+      // Fall back to the runtime environment when the configured origin is invalid.
+    }
+  }
+
   return process.env.NODE_ENV === "production";
 }
 
